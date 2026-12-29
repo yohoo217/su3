@@ -1,0 +1,5 @@
+CFBundleName = "su3";
+CFBundleDisplayName = "su3";
+NSHumanReadableCopyright = "Copyright © 2011-2026 Mengjuei Hsieh et al.\nAll Rights Reserved.";
+"com.su3.inputmethod.su3.Bopomofo" = "su3";
+"com.su3.inputmethod.su3.PlainBopomofo" = "su3 傳統注音";
