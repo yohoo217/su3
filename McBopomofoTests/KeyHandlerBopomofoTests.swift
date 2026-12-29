@@ -108,6 +108,194 @@ class KeyHandlerBopomofoTests: XCTestCase {
     func testSu3RetypeAfterSpacedEnglishDeleted() { XCTAssertEqual(typeMixed("coffee " + String(repeating: "\u{8}", count: 7) + "coffee ").buffer, "coffee ") }
     func testSu3RetypeAfterPreviewDeleted() { XCTAssertEqual(typeMixed("coffee" + String(repeating: "\u{8}", count: 6) + "coffee ").buffer, "coffee ") }
 
+    func testSu3EnglishPrefixesStayEditableUntilTab() {
+        for (prefix, word) in [("pro", "production"), ("dep", "deploy")] {
+            for count in 1...prefix.count {
+                handler.clear()
+                let keys = String(prefix.prefix(count))
+                let preview = typeMixed(keys)
+                XCTAssertEqual(preview.buffer, keys)
+                XCTAssertTrue(preview.committed.isEmpty)
+            }
+            handler.clear()
+            XCTAssertEqual(typeMixed(prefix + "\t").buffer, word)
+            handler.clear()
+            XCTAssertEqual(typeMixed(prefix + "\r").committed, prefix)
+        }
+    }
+
+    func testSu3InvalidToneCannotCollapseEnglishLetters() {
+        for keys in ["pro3", "dep4", "zzzz6", "coffee3"] {
+            handler.clear()
+            let result = typeMixed(keys)
+            XCTAssertEqual(result.committed + result.buffer, keys, keys)
+        }
+    }
+
+    func testSu3PunctuationAtEnglishBoundary() {
+        for keys in ["pro.", "dep;", "coffee.", "deploy,", "dep/", "su3coffee."] {
+            handler.clear()
+            let result = typeMixed(keys)
+            XCTAssertEqual(result.committed + result.buffer, keys.replacingOccurrences(of: "su3", with: "你"), keys)
+        }
+    }
+
+    func testSu3CorrectionsKeepMixedBoundary() {
+        XCTAssertEqual(typeMixed("su3coffeeclx\u{8}3\r").committed, "你coffee好")
+        XCTAssertEqual(typeMixed("su3pro\u{8}o\tcl3\r").committed, "你production好")
+    }
+
+    func testSu3MalformedKeyboardSequencesRemainRecoverable() {
+        // These are literal fragments captured from typing sessions. Invalid
+        // readings must never silently discard the original keystrokes.
+        for keys in ["uv0", "ua0", "uv;", "ke7", "kx7", "jc8", "I3ur."] {
+            handler.clear()
+            let result = typeMixed(keys + "\r")
+            XCTAssertEqual(result.committed + result.buffer, keys, keys)
+        }
+    }
+
+    func testSu3DeferredConversionAtNextBoundary() {
+        handler.su3DeferConversion = true
+        defer { handler.su3DeferConversion = false }
+        XCTAssertEqual(typeMixed("su3").buffer, "su3")
+        handler.clear()
+        XCTAssertEqual(typeMixed("su3\r").committed, "你")
+        handler.clear()
+        XCTAssertEqual(typeMixed("su3coffee\r").committed, "你coffee")
+        handler.clear()
+        XCTAssertEqual(typeMixed("su3\u{8}\r").committed, "su")
+    }
+
+    func testSu3CodeContextPreservesIdentifiers() {
+        handler.su3CodeContext = true
+        handler.su3DeferConversion = true
+        defer {
+            handler.su3CodeContext = false
+            handler.su3DeferConversion = false
+        }
+        XCTAssertEqual(typeMixed("su3\r").committed, "su3")
+    }
+
+    func testSu3ImmediateBackspaceRestoresOriginalKeys() {
+        XCTAssertEqual(typeMixed("su3\u{8}\r").committed, "su3")
+        handler.clear()
+        XCTAssertEqual(typeMixed("su3\u{8}\u{8}4\r").committed, "逆")
+    }
+
+    func testSu3ControlShortcutRoundTrip() {
+        let previous = Preferences.su3ToggleKey
+        defer { Preferences.su3ToggleKey = previous }
+        for key in [";", "/"] {
+            Preferences.su3ToggleKey = key
+            handler.clear()
+            _ = typeMixed("su3")
+            var state = handler.buildInputtingState()
+            let input = KeyHandlerInput(inputText: key, keyCode: 0,
+                charCode: charCode(key), flags: [.control], isVerticalMode: false)
+            for expected in ["su3", "你"] {
+                XCTAssertTrue(handler.handle(input: input, state: state) {
+                    state = $0
+                } errorCallback: {})
+                XCTAssertEqual((state as? InputState.Inputting)?.composingBuffer, expected)
+            }
+        }
+    }
+
+    func testSu3EnglishPunctuationAndEditingMatrix() {
+        for word in ["pro", "dep", "coffee", "deploy", "github", "python", "swift"] {
+            for punctuation in [",", ".", ";", ":", "!", "?", "(", ")", "/"] {
+                handler.clear()
+                let result = typeMixed(word + punctuation + "\r")
+                let expectedWord = word == "github" ? "GitHub" : word
+                XCTAssertEqual(result.committed + result.buffer, expectedWord + punctuation,
+                               word + punctuation)
+            }
+        }
+        for word in ["pro", "dep", "coffee", "deploy"] {
+            for count in 1...word.count {
+                handler.clear()
+                let result = typeMixed(word + String(repeating: "\u{8}", count: count)
+                    + String(word.suffix(count)) + "\r")
+                XCTAssertEqual(result.committed + result.buffer, word, word + " \(count)")
+            }
+        }
+    }
+
+    func testSu3HalfWidthPunctuationAfterChinese() {
+        let previous = Preferences.halfWidthPunctuationEnabled
+        Preferences.halfWidthPunctuationEnabled = true
+        defer { Preferences.halfWidthPunctuationEnabled = previous }
+        for punctuation in [",", ".", ";", "!", "?", "(", ")"] {
+            handler.clear()
+            let result = typeMixed("su3" + punctuation + "\r")
+            XCTAssertEqual(result.committed + result.buffer, "你" + punctuation, punctuation)
+        }
+    }
+
+    func testSu3PunctuationCanStillStartTonedZhuyin() {
+        let previous = Preferences.halfWidthPunctuationEnabled
+        Preferences.halfWidthPunctuationEnabled = true
+        defer { Preferences.halfWidthPunctuationEnabled = previous }
+        for keys in [",4", ".4", ";3"] {
+            handler.clear()
+            let result = typeMixed("su3" + keys + "\r")
+            let output = result.committed + result.buffer
+            XCTAssertTrue(output.hasPrefix("你"), keys)
+            XCTAssertEqual(output.count, 2, keys)
+            XCTAssertFalse(output.contains(String(keys.first!)), keys)
+        }
+    }
+
+    func testSu3PhoneticFinalAndUnmatchedTab() {
+        XCTAssertEqual(typeMixed("c.4\r").committed, "後")
+        XCTAssertEqual(typeMixed("zzzzzz\t\r").committed, "zzzzzz")
+        XCTAssertEqual(typeMixed("su3dep\u{1b}cl3\r").committed, "你好")
+    }
+
+    @MainActor
+    func testSu3MarkedTextReplacementInAppKit() throws {
+        let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
+        let range = NSRange(location: NSNotFound, length: 0)
+        let codes: [Character: UInt16] = [
+            "s": 1, "u": 32, "3": 20, "c": 8, "o": 31, "f": 3, "e": 14, "l": 37,
+            "d": 2, "p": 35, "r": 15, "\t": 48, "\r": 36, ".": 47,
+        ]
+        var state: InputState = InputState.Empty()
+        func typeKeys(_ keys: String) throws {
+            for key in keys {
+                let code = try XCTUnwrap(codes[key])
+                let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                    modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                    characters: String(key), charactersIgnoringModifiers: String(key),
+                    isARepeat: false, keyCode: code))
+                let input = KeyHandlerInput(event: event, isVerticalMode: false)
+                let handled = handler.handle(input: input, state: state) { next in
+                    state = next
+                    if let preview = next as? InputState.Inputting {
+                        text.setMarkedText(preview.attributedString,
+                            selectedRange: NSRange(location: Int(preview.cursorIndex), length: 0),
+                            replacementRange: range)
+                    } else if let commit = next as? InputState.Committing {
+                        text.insertText(commit.poppedText, replacementRange: range)
+                    }
+                } errorCallback: { XCTFail("Unexpected error for \(key)") }
+                XCTAssertTrue(handled)
+            }
+        }
+        try typeKeys("pro")
+        XCTAssertEqual(text.string, "pro")
+        XCTAssertTrue(text.hasMarkedText())
+        try typeKeys(".")
+        XCTAssertEqual(text.string, "pro.")
+        XCTAssertFalse(text.hasMarkedText())
+        try typeKeys("su3coffeecl3\rdep")
+        XCTAssertEqual(text.string, "pro.你coffee好dep")
+        try typeKeys("\t\r")
+        XCTAssertEqual(text.string, "pro.你coffee好deploy")
+        XCTAssertFalse(text.hasMarkedText())
+    }
+
     func testSu3ShortPrefixEdits() {
         for prefix in ["pr", "dep", "zzz", "abc", "coffee", "pro"] {
             handler.clear()
@@ -1512,13 +1700,15 @@ class KeyHandlerBopomofoTests: XCTestCase {
 
         XCTAssertTrue(state is InputState.Inputting, "\(state)")
         if let state = state as? InputState.Inputting {
-            XCTAssertEqual(state.composingBuffer, "你")
-            XCTAssertEqual(state.cursorIndex, 1)
+            XCTAssertEqual(state.composingBuffer, "你cl3")
+            XCTAssertEqual(state.cursorIndex, 4)
         }
 
+        for _ in 0..<4 {
         handler.handle(input: backspace, state: state) { newState in
             state = newState
         } errorCallback: {
+        }
         }
 
         XCTAssertTrue(state is InputState.EmptyIgnoringPreviousState, "\(state)")
@@ -2980,6 +3170,9 @@ extension KeyHandlerBopomofoTests {
     }
 
     func testEnterAssocatedPunctuaton() {
+        let halfWidth = Preferences.halfWidthPunctuationEnabled
+        Preferences.halfWidthPunctuationEnabled = false
+        defer { Preferences.halfWidthPunctuationEnabled = halfWidth }
         let associatedPhrasesEnabled = Preferences.associatedPhrasesEnabled
         Preferences.associatedPhrasesEnabled = true
         var state: InputState = InputState.Empty()
@@ -3313,6 +3506,9 @@ extension KeyHandlerBopomofoTests {
     }
 
     func testBopomofoFontAnnotationSupport(input: String, expected: String) {
+        let halfWidth = Preferences.halfWidthPunctuationEnabled
+        Preferences.halfWidthPunctuationEnabled = false
+        defer { Preferences.halfWidthPunctuationEnabled = halfWidth }
         let asociatedPhrases = Preferences.associatedPhrasesEnabled
         Preferences.associatedPhrasesEnabled = false
         defer {

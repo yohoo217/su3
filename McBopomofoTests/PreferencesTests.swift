@@ -171,11 +171,12 @@ final class PreferencesTests {
 
     @Test("Test half-width punctuation toggle")
     func testHalfWidthPunctuationEnabled() {
+        let previous = Preferences.halfWidthPunctuationEnabled
+        defer { Preferences.halfWidthPunctuationEnabled = previous }
+        Preferences.halfWidthPunctuationEnabled = false
         #expect(Preferences.halfWidthPunctuationEnabled == false)
-        Preferences.halfWidthPunctuationEnabled = true
-        #expect(Preferences.halfWidthPunctuationEnabled == true)
         _ = Preferences.toggleHalfWidthPunctuationEnabled()
-        #expect(Preferences.halfWidthPunctuationEnabled == false)
+        #expect(Preferences.halfWidthPunctuationEnabled == true)
     }
 
     @Test("Test ESC key clearing input buffer")

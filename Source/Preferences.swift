@@ -215,6 +215,9 @@ struct CandidateListTextSize {
 // MARK: -
 
 class Preferences: NSObject {
+    @UserDefault(key: "su3ToggleKey", defaultValue: ";")
+    @objc static var su3ToggleKey: String
+
     static var allKeys: [String] {
         [
             kLetterBehaviorKey,
@@ -250,6 +253,12 @@ class Preferences: NSObject {
     }
 
     @objc static func populateDefaults() {
+        // Adopt half width punctuation once, then respect the user's setting.
+        let punctuationMigration = "su3HalfWidthDefaultV1"
+        if !UserDefaults.standard.bool(forKey: punctuationMigration) {
+            Preferences.halfWidthPunctuationEnabled = true
+            UserDefaults.standard.set(true, forKey: punctuationMigration)
+        }
         Preferences.keyboardLayout = Preferences.keyboardLayout
         Preferences.basisKeyboardLayout = Preferences.basisKeyboardLayout
         Preferences.functionKeyboardLayout = Preferences.functionKeyboardLayout
@@ -327,7 +336,7 @@ class Preferences: NSObject {
         return chineseConversionEnabled
     }
 
-    @UserDefault(key: kHalfWidthPunctuationEnabledKey, defaultValue: false)
+    @UserDefault(key: kHalfWidthPunctuationEnabledKey, defaultValue: true)
     @objc static var halfWidthPunctuationEnabled: Bool
 
     @objc static func toggleHalfWidthPunctuationEnabled() -> Bool {

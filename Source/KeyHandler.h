@@ -62,6 +62,8 @@ NS_SWIFT_UI_ACTOR
 @end
 
 @interface KeyHandler : NSObject
+@property (nonatomic) BOOL su3CodeContext;
+@property (nonatomic) BOOL su3DeferConversion;
 @property (nonatomic, strong, nullable) NSUserDefaults *su3LearningDefaults;
 @property (nonatomic, strong, nullable) id<SU3LocalPredictionProvider> localPredictionProvider;
 

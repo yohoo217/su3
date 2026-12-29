@@ -31,6 +31,7 @@
 #import "reading_grid.h"
 
 #import <algorithm>
+#import <cstring>
 #import <optional>
 #import <sstream>
 #import <string>
@@ -75,7 +76,7 @@ static bool su3EnglishWord(const std::string &keys)
     if (keys.size() < 3) return false;
     static const std::unordered_set<std::string> englishWords = {
         "api", "app", "apple", "backend", "bug", "build", "chat", "chrome", "cloud",
-        "code", "debug", "deploy", "design", "docker", "email", "feature", "frontend",
+        "code", "coffee", "debug", "deploy", "design", "docker", "email", "feature", "frontend",
         "git", "github", "hello", "icloud", "ipad", "iphone", "issue", "linkedin", "linux", "login", "mac", "meeting",
         "model", "office", "online", "openai", "project", "production", "python", "release",
         "review", "server", "slack", "swift", "team", "test", "update", "website", "youtube", "zoom"
@@ -116,10 +117,17 @@ static std::string su3EnglishSpelling(const std::string &word)
     NSString *_inputMode;
     std::string _su3RawKeys;
     bool _su3FlipAmbiguousLetter;
+    char _su3PendingPunctuation;
+    char _su3PendingTone;
+    bool _su3Replaying;
+    bool _su3LiteralOverride;
+    bool _su3CanUndoConversion;
     std::vector<NSUInteger> _su3ManualCapitals;
 }
 
 @synthesize delegate = _delegate;
+@synthesize su3DeferConversion = _su3DeferConversion;
+@synthesize su3CodeContext = _su3CodeContext;
 @synthesize su3LearningDefaults = _su3LearningDefaults;
 @synthesize localPredictionProvider = _localPredictionProvider;
 
@@ -425,6 +433,10 @@ static std::string su3EnglishSpelling(const std::string &word)
 {
     _su3RawKeys.clear();
     _su3FlipAmbiguousLetter = false;
+    _su3PendingPunctuation = 0;
+    _su3PendingTone = 0;
+    _su3LiteralOverride = false;
+    _su3CanUndoConversion = false;
     _su3ManualCapitals.clear();
     _bpmfReadingBuffer->clear();
     _grid->clear();
@@ -482,16 +494,42 @@ static std::string su3EnglishSpelling(const std::string &word)
     [self _walk];
 }
 
+- (BOOL)su3HasReading:(const std::string&)keys
+{
+    if (keys.empty() || keys.size() > 4) return NO;
+    auto layout = _bpmfReadingBuffer->keyboardLayout();
+    auto syllable = layout->syllableFromKeySequence(keys);
+    return layout->keySequenceFromSyllable(syllable) == keys &&
+        _languageModel->hasUnigrams(syllable.composedString());
+}
+
+- (BOOL)su3ToggleReading
+{
+    if (!_bpmfReadingBuffer->isEmpty()) return NO;
+    if (!_su3RawKeys.empty()) {
+        if (![self su3HasReading:_su3RawKeys]) return NO;
+        auto syllable = _bpmfReadingBuffer->keyboardLayout()->syllableFromKeySequence(_su3RawKeys);
+        _grid->insertReading(syllable.composedString());
+        _su3RawKeys.clear();
+        _su3LiteralOverride = false;
+    } else {
+        if (!_grid->cursor()) return NO;
+        auto reading = _grid->readings()[_grid->cursor() - 1];
+        if (reading.empty() || reading[0] == '_' || reading == " ") return NO;
+        auto syllable = Formosa::Mandarin::BopomofoSyllable::FromComposedString(reading);
+        _su3RawKeys = _bpmfReadingBuffer->keyboardLayout()->keySequenceFromSyllable(syllable);
+        _grid->deleteReadingBeforeCursor();
+        _su3LiteralOverride = true;
+    }
+    [self _walk];
+    return YES;
+}
+
 - (BOOL)su3MatchesEnglish
 {
     if (_su3RawKeys.empty()) return NO;
-    auto layout = _bpmfReadingBuffer->keyboardLayout();
-    auto syllable = layout->syllableFromKeySequence(_su3RawKeys);
-    // Only an exact reading with a dictionary entry may become Chinese.
-    // All other letter sequences remain literal English, including names
-    // that are absent from the system English dictionary.
-    if (layout->keySequenceFromSyllable(syllable) != _su3RawKeys ||
-        !_languageModel->hasUnigrams(syllable.composedString())) return YES;
+    if (_su3LiteralOverride) return YES;
+    if (![self su3HasReading:_su3RawKeys]) return YES;
     if (_su3RawKeys.size() != 1) return NO;
     bool followsChinese = false;
     for (auto values = _latestWalk.valuesAsStrings(); !values.empty(); values.pop_back()) {
@@ -511,6 +549,17 @@ static std::string su3EnglishSpelling(const std::string &word)
         return;
     }
 
+    if (_su3PendingTone) {
+        char tone = _su3PendingTone;
+        _su3PendingTone = 0;
+        std::string keys = _su3RawKeys + tone;
+        if ([self su3HasReading:keys]) {
+            auto syllable = _bpmfReadingBuffer->keyboardLayout()->syllableFromKeySequence(keys);
+            _grid->insertReading(syllable.composedString());
+            _su3RawKeys.clear();
+            [self _walk];
+        }
+    }
     // Preserve a recognized English preview on focus changes.
     if (![self su3MatchesEnglish]) _bpmfReadingBuffer->clear();
     InputStateInputting *inputting = (InputStateInputting *)[self buildInputtingState];
@@ -532,6 +581,49 @@ static std::string su3EnglishSpelling(const std::string &word)
     InputState *state = inState;
     UniChar charCode = input.charCode;
     McBopomofoEmacsKey emacsKey = input.emacsKey;
+    if (_su3PendingTone && !_su3Replaying) {
+        char tone = _su3PendingTone;
+        _su3PendingTone = 0;
+        if (charCode == 8) {
+            stateCallback([self buildInputtingState]);
+            return YES;
+        }
+        _su3Replaying = true;
+        KeyHandlerInput *replay = [[KeyHandlerInput alloc] initWithInputText:[NSString stringWithFormat:@"%c", tone]
+            keyCode:0 charCode:tone flags:0 isVerticalMode:input.useVerticalMode inputTextIgnoringModifiers:nil];
+        [self handleInput:replay state:state stateCallback:^(InputState *next) {
+            stateCallback(next);
+        } errorCallback:errorCallback];
+        _su3Replaying = false;
+        state = [self buildInputtingState];
+    }
+
+    BOOL shortcut = input.isControlHold && !input.isCommandHold && !input.isOptionHold &&
+        !input.isShiftHold && [input.inputTextIgnoringModifiers isEqual:Preferences.su3ToggleKey];
+    BOOL undo = _su3CanUndoConversion && charCode == 8 && !input.isControlHold &&
+        !input.isCommandHold && !input.isOptionHold;
+    _su3CanUndoConversion = false;
+    if (_inputMode == InputModeBopomofo && [state isKindOfClass:[InputStateInputting class]] &&
+        (shortcut || undo) && [self su3ToggleReading]) {
+        stateCallback([self buildInputtingState]);
+        return YES;
+    }
+    if (_su3LiteralOverride && (charCode == 13 || charCode == 32)) {
+        InputStateInputting *preview = (InputStateInputting *)[self buildInputtingState];
+        NSString *text = charCode == 32 ? [preview.composingBuffer stringByAppendingString:@" "] : preview.composingBuffer;
+        [self clear];
+        stateCallback([[InputStateCommitting alloc] initWithPoppedText:text]);
+        stateCallback([[InputStateEmptyIgnoringPreviousState alloc] init]);
+        return YES;
+    }
+    if (_su3LiteralOverride && (input.isShiftHold || input.isCommandHold ||
+        input.isOptionHold || input.isCursorBackward || input.isCursorForward ||
+        input.isHome || input.isEnd)) {
+        [self handleForceCommitWithStateCallback:stateCallback];
+        stateCallback([[InputStateEmptyIgnoringPreviousState alloc] init]);
+        return NO;
+    }
+
 
     // MARK: Handle Selecting Feature
     if ([state isKindOfClass:[InputStateSelectingFeature class]] ||
@@ -714,15 +806,77 @@ static std::string su3EnglishSpelling(const std::string &word)
         _su3ManualCapitals.clear();
     const bool track = _inputMode == InputModeBopomofo && composing && unmodified &&
         _bpmfReadingBuffer->keyboardLayout() == Formosa::Mandarin::BopomofoKeyboardLayout::StandardLayout();
-    if (track && (charCode == '/' || charCode == ',') && [self su3MatchesEnglish]) {
-        _bpmfReadingBuffer->clear();
-        [self su3InsertWord:_su3RawKeys];
-        _su3RawKeys.clear();
-        NSString *text = ((InputStateInputting *)[self buildInputtingState]).composingBuffer;
-        NSString *punctuation = [NSString stringWithFormat:@"%c", (char)charCode];
+    if (track && self.su3DeferConversion && !self.su3CodeContext && !_su3Replaying && !_su3RawKeys.empty() &&
+        charCode != 0 && charCode < 128 && std::strchr("3467", (char)charCode)) {
+        std::string reading = _su3RawKeys + (char)charCode;
+        if ([self su3HasReading:reading]) {
+            _su3PendingTone = (char)charCode;
+            stateCallback([self buildInputtingState]);
+            return YES;
+        }
+    }
+    if (self.su3CodeContext && track && !_su3RawKeys.empty()) {
+        if (charCode >= '0' && charCode <= '9') {
+            InputStateInputting *preview = (InputStateInputting *)[self buildInputtingState];
+            NSString *text = [preview.composingBuffer stringByAppendingFormat:@"%c", (char)charCode];
+            [self clear];
+            stateCallback([[InputStateCommitting alloc] initWithPoppedText:text]);
+            stateCallback([[InputStateEmptyIgnoringPreviousState alloc] init]);
+            return YES;
+        }
+    }
+    // A comma, period or semicolon is also a Zhuyin key on the standard
+    // layout. Show ASCII punctuation after Chinese and reinterpret it only
+    // when an explicit tone completes a valid syllable.
+    if (_su3PendingPunctuation) {
+        char pending = _su3PendingPunctuation;
+        _su3PendingPunctuation = 0;
+        if (track && _su3RawKeys.empty() && _bpmfReadingBuffer->isEmpty() &&
+            _grid->cursor() > 0 && charCode < 128 && charCode != 0 &&
+            std::strchr("3467", (char)charCode)) {
+            std::string reading(1, pending);
+            reading.push_back((char)charCode);
+            if ([self su3HasReading:reading]) {
+                _grid->deleteReadingBeforeCursor();
+                [self _walk];
+                _su3RawKeys.assign(1, pending);
+            }
+        }
+    }
+    if (track && Preferences.halfWidthPunctuationEnabled && _su3RawKeys.empty() &&
+        _bpmfReadingBuffer->isEmpty() && _grid->cursor() > 0 &&
+        (charCode == ',' || charCode == '.' || charCode == ';')) {
+        NSString *before = [self su3TextBeforeReading:_grid->cursor()];
+        unichar last = before.length ? [before characterAtIndex:before.length - 1] : 0;
+        if (last >= 0x3400 && last <= 0x9fff) {
+            std::string reading = charCode == ',' ? "_half_punctuation_Standard_<" :
+                (charCode == '.' ? "_half_punctuation_Standard_>" : "_half_punctuation_;");
+            if (_languageModel->hasUnigrams(reading)) {
+                _grid->insertReading(reading);
+                [self _walk];
+                _su3PendingPunctuation = (char)charCode;
+                stateCallback([self buildInputtingState]);
+                return YES;
+            }
+        }
+    }
+    // A shifted Latin letter followed by a digit is commonly an identifier.
+    // Preserve it before the tone handler can reinterpret the digit.
+    if (track && !_su3ManualCapitals.empty() && _su3RawKeys.empty() &&
+        _bpmfReadingBuffer->isEmpty() && charCode >= '0' && charCode <= '9') {
+        InputStateInputting *preview = (InputStateInputting *)[self buildInputtingState];
+        NSString *text = [preview.composingBuffer stringByAppendingFormat:@"%c", (char)charCode];
         [self clear];
-        stateCallback([[InputStateCommitting alloc] initWithPoppedText:[text stringByAppendingString:punctuation]]);
+        stateCallback([[InputStateCommitting alloc] initWithPoppedText:text]);
         stateCallback([[InputStateEmptyIgnoringPreviousState alloc] init]);
+        return YES;
+    }
+    // A preview is lossless. Feeding arbitrary letters to the phonetic buffer
+    // here would overwrite earlier consonants before the boundary is known.
+    if (track && charCode >= 'a' && charCode <= 'z' && _bpmfReadingBuffer->isEmpty()) {
+        _su3FlipAmbiguousLetter = false;
+        _su3RawKeys.push_back(static_cast<char>(charCode));
+        stateCallback([self buildInputtingState]);
         return YES;
     }
     if (track && charCode == 9) {
@@ -741,20 +895,17 @@ static std::string su3EnglishSpelling(const std::string &word)
             stateCallback([self buildInputtingState]);
             return YES;
         }
+        if (!_su3RawKeys.empty()) return YES;
     }
     // A following nonletter phonetic key supplies evidence for the boundary.
     // Replay only an exact, dictionary-backed Zhuyin suffix after the English word.
     const bool finishFirstTone = charCode == ' ' || charCode == 13;
     if (track && charCode < 128 && !(charCode >= 'a' && charCode <= 'z') && !su3EnglishWord(_su3RawKeys) &&
         (finishFirstTone || (_bpmfReadingBuffer->isValidKey((char)charCode) && charCode != ' '))) {
-        auto layout = _bpmfReadingBuffer->keyboardLayout();
         for (size_t n = _su3RawKeys.size(); n >= 3 && _su3RawKeys.size() - n <= 3; --n) {
             std::string suffix = _su3RawKeys.substr(n);
             if (!finishFirstTone) suffix.push_back((char)charCode);
-            if (suffix.empty()) continue;
-            auto syllable = layout->syllableFromKeySequence(suffix);
-            if (layout->keySequenceFromSyllable(syllable) != suffix ||
-                !_languageModel->hasUnigrams(syllable.composedString()) ||
+            if (![self su3HasReading:suffix] ||
                 !su3EnglishWord(_su3RawKeys.substr(0,n))) continue;
             [self su3InsertWord:_su3RawKeys.substr(0,n)];
             _bpmfReadingBuffer->clear();
@@ -763,14 +914,7 @@ static std::string su3EnglishSpelling(const std::string &word)
             break;
         }
     }
-    if (track && charCode >= 'a' && charCode <= 'z') {
-        if (!_su3RawKeys.empty() || _bpmfReadingBuffer->isEmpty()) {
-            _su3FlipAmbiguousLetter = false;
-            _su3RawKeys.push_back(static_cast<char>(charCode));
-        }
-    } else if (track && charCode == 8 && !_su3RawKeys.empty()) {
-        // The phonetic buffer collapses repeated consonants. Replay the
-        // original keys to restore the exact prefix after a correction.
+    if (track && charCode == 8 && !_su3RawKeys.empty()) {
         _su3RawKeys.pop_back();
         _su3FlipAmbiguousLetter = false;
         if (_su3RawKeys.empty() && !_grid->length()) {
@@ -778,13 +922,36 @@ static std::string su3EnglishSpelling(const std::string &word)
             stateCallback([[InputStateEmptyIgnoringPreviousState alloc] init]);
             return YES;
         }
-        _bpmfReadingBuffer->clear();
-        for (char key : _su3RawKeys) _bpmfReadingBuffer->combineKey(key);
         stateCallback([self buildInputtingState]);
         return YES;
     } else {
         const bool moveCursor = input.isCursorBackward || input.isCursorForward;
-        if (track && (charCode == ' ' || charCode == 13 || moveCursor) && [self su3MatchesEnglish]) {
+        if (track && !_su3RawKeys.empty() && charCode > 32 && charCode < 127) {
+            std::string keys = _su3RawKeys + static_cast<char>(charCode);
+            bool phonetic = [self su3HasReading:keys];
+            // A final such as ㄠ may require a tone to have a candidate.
+            if (!phonetic && keys.size() < 4 && _bpmfReadingBuffer->isValidKey((char)charCode)) {
+                for (char tone : std::string("3467")) {
+                    if ([self su3HasReading:keys + tone]) { phonetic = true; break; }
+                }
+            }
+            if (!phonetic) {
+                InputStateInputting *preview = (InputStateInputting *)[self buildInputtingState];
+                NSMutableString *text = [preview.composingBuffer mutableCopy];
+                [text insertString:[NSString stringWithFormat:@"%c", (char)charCode] atIndex:preview.cursorIndex];
+                [self clear];
+                stateCallback([[InputStateCommitting alloc] initWithPoppedText:text]);
+                stateCallback([[InputStateEmptyIgnoringPreviousState alloc] init]);
+                return YES;
+            }
+        }
+        if (track && (moveCursor || input.isHome || input.isEnd) &&
+            !_su3RawKeys.empty() && ![self su3MatchesEnglish]) {
+            errorCallback();
+            stateCallback(state);
+            return YES;
+        }
+        if (track && (moveCursor || finishFirstTone) && [self su3MatchesEnglish]) {
             _bpmfReadingBuffer->clear();
             for (char ch : _su3RawKeys) {
                 _grid->insertReading("_letter_" + std::string(1, (char)toupper(ch)));
@@ -803,6 +970,15 @@ static std::string su3EnglishSpelling(const std::string &word)
             }
             // Continue through the normal cursor handler with editable letters.
             state = [self buildInputtingState];
+        }
+        if (!_su3RawKeys.empty()) {
+            if (track && (finishFirstTone || (charCode > 32 && charCode < 127))) {
+                for (char key : _su3RawKeys) _bpmfReadingBuffer->combineKey(key);
+            } else if (charCode == 27) {
+                return [self _handleEscWithState:state stateCallback:stateCallback errorCallback:errorCallback];
+            } else {
+                [self su3InsertWord:_su3RawKeys];
+            }
         }
         _su3RawKeys.clear();
     }
@@ -908,6 +1084,7 @@ static std::string su3EnglishSpelling(const std::string &word)
 
         // then update the text
         _bpmfReadingBuffer->clear();
+        _su3CanUndoConversion = track;
 
         InputStateInputting *inputting = (InputStateInputting *)[self buildInputtingState];
         stateCallback(inputting);
@@ -1285,7 +1462,9 @@ static std::string su3EnglishSpelling(const std::string &word)
         // Bopomofo reading, in odds with the expectation of users from
         // other platforms
 
-        if (!_bpmfReadingBuffer->isEmpty()) {
+        if (!_bpmfReadingBuffer->isEmpty() || !_su3RawKeys.empty()) {
+            _su3RawKeys.clear();
+            _su3FlipAmbiguousLetter = false;
             _bpmfReadingBuffer->clear();
             if (!_grid->length()) {
                 InputStateEmptyIgnoringPreviousState *empty = [[InputStateEmptyIgnoringPreviousState alloc] init];
@@ -2807,6 +2986,7 @@ static std::string su3EnglishSpelling(const std::string &word)
 
     NSString *head = @(headStr.c_str());
     NSString *reading = !_su3RawKeys.empty() ? @(_su3RawKeys.c_str()) : @(_bpmfReadingBuffer->composedString().c_str());
+    if (_su3PendingTone) reading = [reading stringByAppendingFormat:@"%c", _su3PendingTone];
     NSString *tail = @(tailStr.c_str());
     NSString *composedText = [head stringByAppendingString:[reading stringByAppendingString:tail]];
     NSMutableString *casedText = [NSMutableString stringWithCapacity:composedText.length];
@@ -2844,7 +3024,7 @@ static std::string su3EnglishSpelling(const std::string &word)
     }
     if (_su3RawKeys.size() >= 2) {
         auto layout = _bpmfReadingBuffer->keyboardLayout();
-        auto syllable = _bpmfReadingBuffer->syllable();
+        auto syllable = layout->syllableFromKeySequence(_su3RawKeys);
         if (completion) {
             newState.tooltip = [NSString stringWithFormat:@"%@   ⇥ Tab 補全", completion];
         } else if (layout->keySequenceFromSyllable(syllable) == _su3RawKeys) {
