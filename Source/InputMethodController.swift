@@ -32,6 +32,46 @@ import SystemCharacterInfo
 import TooltipUI
 import FoundationModels
 
+private enum SU3InputTrace {
+    private static let key = "su3InputTraceEnabled"
+    private static let queue = DispatchQueue(label: "su3.input.trace")
+    private static let maximumBytes: UInt64 = 5 * 1024 * 1024
+    static var enabled: Bool {
+        get { UserDefaults.standard.bool(forKey: key) }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+    static let path: String = {
+        let files = FileManager.default
+        let directory = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/su3")
+        try? files.createDirectory(atPath: directory, withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+        try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory)
+        let log = (directory as NSString).appendingPathComponent("input-trace.log")
+        for file in [log, log + ".1"] where files.fileExists(atPath: file) {
+            try? files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file)
+        }
+        return log
+    }()
+    static func write(_ line: String) {
+        guard enabled else { return }
+        queue.async {
+            let record = "\(ISO8601DateFormatter().string(from: Date())) \(line)\n"
+            if let data = record.data(using: .utf8) {
+                let archive = path + ".1"
+                let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.uint64Value ?? 0
+                if size + UInt64(data.count) > maximumBytes {
+                    try? FileManager.default.removeItem(atPath: archive)
+                    try? FileManager.default.moveItem(atPath: path, toPath: archive)
+                }
+                if FileManager.default.fileExists(atPath: path), let handle = try? FileHandle(forWritingTo: URL(fileURLWithPath: path)) {
+                    handle.seekToEndOfFile(); handle.write(data); try? handle.close()
+                } else { try? data.write(to: URL(fileURLWithPath: path)) }
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+            }
+        }
+    }
+}
+
 func su3ValidatedSuffix(_ response: String, after text: String) -> String? {
     let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "*\u{60}"))
     var suffix = response.trimmingCharacters(in: trim)
@@ -277,9 +317,16 @@ class McBopomofoInputMethodController: IMKInputController {
         }
     }
 
+    @objc func toggleSu3InputTrace(_ sender: Any?) {
+        SU3InputTrace.enabled.toggle()
+        if SU3InputTrace.enabled { SU3InputTrace.write("trace started path=\(SU3InputTrace.path)") }
+    }
+
     override func menu() -> NSMenu! {
         let menu = NSMenu(title: "Input Method Menu")
         menu.addItem(withTitle: "設定中英還原快捷鍵…", action: #selector(configureSu3Shortcut(_:)), keyEquivalent: "")
+        let traceItem = menu.addItem(withTitle: "錄製 su3 輸入除錯紀錄", action: #selector(toggleSu3InputTrace(_:)), keyEquivalent: "")
+        traceItem.state = SU3InputTrace.enabled ? .on : .off
         menu.addItem(withTitle: "清除 su3 選字記憶…", action: #selector(clearLearnedChoices(_:)), keyEquivalent: "")
         menu.addItem(.separator())
 
@@ -430,7 +477,12 @@ class McBopomofoInputMethodController: IMKInputController {
     // MARK: - IMKServerInput protocol methods
 
     override func commitComposition(_ client: Any!) {
+        let traceThisInput = SU3InputTrace.enabled && !IsSecureEventInputEnabled()
+        let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
         keyHandler.handleForceCommit(stateCallback: { newState in
+            if traceThisInput, let committed = newState as? InputState.Committing {
+                SU3InputTrace.write("app=\(app) forcedCommit=\(committed.poppedText)")
+            }
             self.handle(state: newState, client: client)
         })
     }
@@ -490,13 +542,27 @@ class McBopomofoInputMethodController: IMKInputController {
         let bundle = object?.responds(to: NSSelectorFromString("bundleIdentifier")) == true ? (object?.value(forKey: "bundleIdentifier") as? String ?? "") : ""
         keyHandler.su3DeferConversion = true
         keyHandler.su3CodeContext = ["com.microsoft.VSCode", "com.apple.dt.Xcode", "com.googlecode.iterm2", "com.apple.Terminal"].contains(bundle)
+        let traceThisInput = SU3InputTrace.enabled && !IsSecureEventInputEnabled()
+        if traceThisInput {
+            let app = bundle.isEmpty ? (NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown") : bundle
+            SU3InputTrace.write("app=\(app) key=\(input.charCode) before=\(type(of: state)) code=\(keyHandler.su3CodeContext)")
+        }
         let result = keyHandler.handle(input: input, state: state) { newState in
+            if traceThisInput {
+                let composition = (newState as? InputState.NotEmpty)?.composingBuffer ?? ""
+                SU3InputTrace.write("state=\(type(of: newState)) composition=\(composition)")
+                if let committed = newState as? InputState.Committing {
+                    SU3InputTrace.write("committed=\(committed.poppedText)")
+                }
+            }
             self.handle(state: newState, client: client)
         } errorCallback: {
+            if traceThisInput { SU3InputTrace.write("input error") }
             if Preferences.beepUponInputError {
                 NSSound.beep()
             }
         }
+        if traceThisInput { SU3InputTrace.write("handled=\(result)") }
         return result
     }
 

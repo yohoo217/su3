@@ -806,6 +806,28 @@ static std::string su3EnglishSpelling(const std::string &word)
         _su3ManualCapitals.clear();
     const bool track = _inputMode == InputModeBopomofo && composing && unmodified &&
         _bpmfReadingBuffer->keyboardLayout() == Formosa::Mandarin::BopomofoKeyboardLayout::StandardLayout();
+    // Recover one adjacent transposition only when the tone identifies a
+    // unique dictionary-backed reading. Keep exact readings unchanged.
+    if (track && self.su3DeferConversion && !self.su3CodeContext &&
+        !_su3Replaying && _su3RawKeys.size() >= 2 && _su3RawKeys.size() <= 3 &&
+        charCode > 0 && charCode < 128 && std::strchr("3467", (char)charCode) &&
+        ![self su3HasReading:_su3RawKeys + (char)charCode]) {
+        std::string corrected;
+        bool ambiguous = false;
+        for (size_t i = 1; i < _su3RawKeys.size(); ++i) {
+            std::string trial = _su3RawKeys;
+            std::swap(trial[i-1], trial[i]);
+            if (trial == _su3RawKeys || ![self su3HasReading:trial + (char)charCode]) continue;
+            if (!corrected.empty() && corrected != trial) ambiguous = true;
+            corrected = trial;
+        }
+        if (!corrected.empty() && !ambiguous) {
+            _su3RawKeys = corrected;
+            _su3PendingTone = (char)charCode;
+            stateCallback([self buildInputtingState]);
+            return YES;
+        }
+    }
     if (track && self.su3DeferConversion && !self.su3CodeContext && !_su3Replaying && !_su3RawKeys.empty() &&
         charCode != 0 && charCode < 128 && std::strchr("3467", (char)charCode)) {
         std::string reading = _su3RawKeys + (char)charCode;
@@ -843,14 +865,15 @@ static std::string su3EnglishSpelling(const std::string &word)
             }
         }
     }
-    if (track && Preferences.halfWidthPunctuationEnabled && _su3RawKeys.empty() &&
+    if (track && _su3RawKeys.empty() &&
         _bpmfReadingBuffer->isEmpty() && _grid->cursor() > 0 &&
         (charCode == ',' || charCode == '.' || charCode == ';')) {
         NSString *before = [self su3TextBeforeReading:_grid->cursor()];
         unichar last = before.length ? [before characterAtIndex:before.length - 1] : 0;
         if (last >= 0x3400 && last <= 0x9fff) {
-            std::string reading = charCode == ',' ? "_half_punctuation_Standard_<" :
-                (charCode == '.' ? "_half_punctuation_Standard_>" : "_half_punctuation_;");
+            std::string prefix = Preferences.halfWidthPunctuationEnabled ? "_half_punctuation_" : "_punctuation_";
+            std::string reading = charCode == ',' ? prefix + "Standard_<" :
+                (charCode == '.' ? prefix + "Standard_>" : prefix + ";");
             if (_languageModel->hasUnigrams(reading)) {
                 _grid->insertReading(reading);
                 [self _walk];
@@ -2986,7 +3009,17 @@ static std::string su3EnglishSpelling(const std::string &word)
 
     NSString *head = @(headStr.c_str());
     NSString *reading = !_su3RawKeys.empty() ? @(_su3RawKeys.c_str()) : @(_bpmfReadingBuffer->composedString().c_str());
-    if (_su3PendingTone) reading = [reading stringByAppendingFormat:@"%c", _su3PendingTone];
+    // Preview a Chinese candidate while retaining the original keys for editing.
+    if (self.su3DeferConversion && !self.su3CodeContext && !_su3RawKeys.empty()) {
+        std::string keys = _su3RawKeys;
+        if (_su3PendingTone) keys.push_back(_su3PendingTone);
+        bool preview = _su3PendingTone || (keys.size() >= 2 && !su3EnglishWord(keys) && ![self su3Completion]);
+        if (preview && [self su3HasReading:keys]) {
+            auto syllable = _bpmfReadingBuffer->keyboardLayout()->syllableFromKeySequence(keys);
+            auto candidates = _languageModel->getUnigrams(syllable.composedString());
+            if (!candidates.empty()) reading = @(candidates.front().value().c_str());
+        }
+    }
     NSString *tail = @(tailStr.c_str());
     NSString *composedText = [head stringByAppendingString:[reading stringByAppendingString:tail]];
     NSMutableString *casedText = [NSMutableString stringWithCapacity:composedText.length];

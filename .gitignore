@@ -17,4 +17,6 @@ xcuserdata
 __pycache__
 codecov_comment.md
 DerivedData
+*.profraw
+input-trace.log*
 mcb_tui

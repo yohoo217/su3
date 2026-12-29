@@ -155,10 +155,22 @@ class KeyHandlerBopomofoTests: XCTestCase {
         }
     }
 
+    func testSu3AdjacentKeySwapWithTone() {
+        handler.su3DeferConversion = true
+        defer { handler.su3DeferConversion = false }
+        XCTAssertEqual(typeMixed("us3\r").committed, "你")
+        handler.clear()
+        XCTAssertEqual(typeMixed("su3\r").committed, "你")
+        handler.clear()
+        handler.su3CodeContext = true
+        defer { handler.su3CodeContext = false }
+        XCTAssertEqual(typeMixed("us3\r").committed, "us3")
+    }
+
     func testSu3DeferredConversionAtNextBoundary() {
         handler.su3DeferConversion = true
         defer { handler.su3DeferConversion = false }
-        XCTAssertEqual(typeMixed("su3").buffer, "su3")
+        XCTAssertEqual(typeMixed("su3").buffer, "你")
         handler.clear()
         XCTAssertEqual(typeMixed("su3\r").committed, "你")
         handler.clear()
@@ -230,6 +242,21 @@ class KeyHandlerBopomofoTests: XCTestCase {
             handler.clear()
             let result = typeMixed("su3" + punctuation + "\r")
             XCTAssertEqual(result.committed + result.buffer, "你" + punctuation, punctuation)
+        }
+    }
+
+    func testSu3FullWidthPunctuationAfterChinese() {
+        let previous = Preferences.halfWidthPunctuationEnabled
+        Preferences.halfWidthPunctuationEnabled = false
+        handler.su3DeferConversion = true
+        defer {
+            Preferences.halfWidthPunctuationEnabled = previous
+            handler.su3DeferConversion = false
+        }
+        for (punctuation, expected) in [(",", "你，"), (".", "你。")] {
+            handler.clear()
+            let result = typeMixed("su3" + punctuation + "\r")
+            XCTAssertEqual(result.committed + result.buffer, expected, punctuation)
         }
     }
 
