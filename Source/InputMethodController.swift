@@ -261,8 +261,25 @@ class McBopomofoInputMethodController: IMKInputController {
         }
     }
 
+    @objc func configureSu3Shortcut(_ sender: Any?) {
+        let alert = NSAlert()
+        alert.messageText = "中英還原快捷鍵"
+        alert.informativeText = "Control 搭配一個標點鍵。只切換目前組字中的最後一個音節。"
+        let field = NSTextField(string: Preferences.su3ToggleKey)
+        field.frame = NSRect(x: 0, y: 0, width: 240, height: 24)
+        alert.accessoryView = field
+        alert.addButton(withTitle: "儲存")
+        alert.addButton(withTitle: "取消")
+        if alert.runModal() == .alertFirstButtonReturn,
+           field.stringValue.count == 1,
+           ";,./'[]".contains(field.stringValue) {
+            Preferences.su3ToggleKey = field.stringValue
+        }
+    }
+
     override func menu() -> NSMenu! {
         let menu = NSMenu(title: "Input Method Menu")
+        menu.addItem(withTitle: "設定中英還原快捷鍵…", action: #selector(configureSu3Shortcut(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "清除 su3 選字記憶…", action: #selector(clearLearnedChoices(_:)), keyEquivalent: "")
         menu.addItem(.separator())
 
@@ -469,6 +486,10 @@ class McBopomofoInputMethodController: IMKInputController {
             (attributes?["IMKTextOrientation"] as? NSNumber)?.intValue == 0 || false
         let input = KeyHandlerInput(event: event, isVerticalMode: useVerticalMode)
 
+        let object = client as? NSObject
+        let bundle = object?.responds(to: NSSelectorFromString("bundleIdentifier")) == true ? (object?.value(forKey: "bundleIdentifier") as? String ?? "") : ""
+        keyHandler.su3DeferConversion = true
+        keyHandler.su3CodeContext = ["com.microsoft.VSCode", "com.apple.dt.Xcode", "com.googlecode.iterm2", "com.apple.Terminal"].contains(bundle)
         let result = keyHandler.handle(input: input, state: state) { newState in
             self.handle(state: newState, client: client)
         } errorCallback: {

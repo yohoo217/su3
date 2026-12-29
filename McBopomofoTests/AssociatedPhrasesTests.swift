@@ -90,6 +90,9 @@ final class AssociatedPhrasesTests {
             ("《", "《》"),
         ])
     func testAssociatedPhrasesStatePunctuation1(input: String, result: String) {
+        let previous = Preferences.halfWidthPunctuationEnabled
+        Preferences.halfWidthPunctuationEnabled = false
+        defer { Preferences.halfWidthPunctuationEnabled = previous }
         let state = typeKeys("{")
         let params = BuildAssociatedPhraseParams()
         params.previousState = state
