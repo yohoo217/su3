@@ -54,6 +54,7 @@ extern InputMode InputModePlainBopomofo;
 @end
 
 // Providers return a cached local prediction. Model inference belongs off the input thread.
+NS_SWIFT_UI_ACTOR
 @protocol SU3LocalPredictionProvider <NSObject>
 - (nullable NSString *)cachedCompletionForPrefix:(NSString *)prefix precedingText:(NSString *)context;
 - (nullable NSString *)cachedPreferredCandidateFrom:(NSArray<NSString *> *)candidates precedingText:(NSString *)context;
@@ -61,6 +62,7 @@ extern InputMode InputModePlainBopomofo;
 @end
 
 @interface KeyHandler : NSObject
+@property (nonatomic, strong, nullable) NSUserDefaults *su3LearningDefaults;
 @property (nonatomic, strong, nullable) id<SU3LocalPredictionProvider> localPredictionProvider;
 
 - (BOOL)handleInput:(KeyHandlerInput *)input

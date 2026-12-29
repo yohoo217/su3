@@ -324,6 +324,22 @@ class InputState: NSObject {
     @objc(InputStateInputting)
     class Inputting: NotEmpty {
         @objc var tooltip: String = ""
+        @objc var continuation = ""
+        @objc var dismissedContinuation = false
+
+        @objc var firstContinuationWord: String {
+            var end = continuation.startIndex
+            continuation.enumerateSubstrings(in: continuation.startIndex..<continuation.endIndex,
+                                             options: .byWords) { _, range, _, stop in
+                end = range.upperBound
+                stop = true
+            }
+            if end == continuation.startIndex { return String(continuation.prefix(1)) }
+            if end < continuation.endIndex, continuation[end] == " " {
+                end = continuation.index(after: end)
+            }
+            return String(continuation[..<end])
+        }
 
         @objc override init(composingBuffer: String, cursorIndex: UInt) {
             super.init(composingBuffer: composingBuffer, cursorIndex: cursorIndex)

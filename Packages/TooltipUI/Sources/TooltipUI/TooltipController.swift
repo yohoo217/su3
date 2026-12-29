@@ -25,8 +25,6 @@ import Cocoa
 
 /// The window controller for showing tooltops.
 public class TooltipController: NSWindowController {
-    private let backgroundColor = NSColor(
-        calibratedHue: 0.16, saturation: 0.22, brightness: 0.97, alpha: 1.0)
     private var messageTextField: NSTextField
     private var tooltip: String = "" {
         didSet {
@@ -48,11 +46,24 @@ public class TooltipController: NSWindowController {
         messageTextField.isEditable = false
         messageTextField.isSelectable = false
         messageTextField.isBezeled = false
-        messageTextField.textColor = .black
-        messageTextField.drawsBackground = true
-        messageTextField.backgroundColor = backgroundColor
-        messageTextField.font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
-        panel.contentView?.addSubview(messageTextField)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.ignoresMouseEvents = true
+        panel.animationBehavior = .none
+        let surface = NSVisualEffectView(frame: contentRect)
+        surface.material = .popover
+        surface.state = .active
+        surface.wantsLayer = true
+        surface.layer?.cornerRadius = 9
+        surface.layer?.masksToBounds = true
+        surface.layer?.borderWidth = 0.5
+        surface.layer?.borderColor = NSColor.gray.withAlphaComponent(0.32).cgColor
+        panel.contentView = surface
+        messageTextField.textColor = .labelColor
+        messageTextField.drawsBackground = false
+        messageTextField.font = .systemFont(ofSize: 13, weight: .medium)
+        messageTextField.lineBreakMode = .byTruncatingTail
+        surface.addSubview(messageTextField)
 
         super.init(window: panel)
     }
@@ -68,9 +79,24 @@ public class TooltipController: NSWindowController {
     ///   - point: The origin of the window.
     @objc(showTooltip:atPoint:)
     public func show(tooltip: String, at point: NSPoint) {
-        self.tooltip = tooltip
-        window?.orderFront(nil)
+        messageTextField.textColor = .labelColor
+        if self.tooltip != tooltip { self.tooltip = tooltip }
         set(windowLocation: point)
+        if window?.isVisible != true { window?.orderFront(nil) }
+    }
+
+    /// Keep suggestions outside the client buffer so switching apps cannot commit them.
+    public func showContinuation(_ suffix: String, caret: NSRect) -> Bool {
+        guard let screen = NSScreen.screens.first(where: { $0.visibleFrame.contains(caret.origin) }),
+              let window else { return false }
+        let hint = suffix + "   ⇥ Tab 整句   ⌥→ 一詞"
+        messageTextField.textColor = .secondaryLabelColor
+        if tooltip != hint { tooltip = hint }
+        let origin = NSPoint(x: caret.maxX + 4, y: caret.midY - window.frame.height / 2)
+        guard screen.visibleFrame.contains(NSRect(origin: origin, size: window.frame.size)) else { return false }
+        window.setFrameOrigin(origin)
+        if !window.isVisible { window.orderFront(nil) }
+        return true
     }
 
     /// Hide the tooltip window.
@@ -125,12 +151,11 @@ public class TooltipController: NSWindowController {
     }
 
     private func adjustSize() {
-        let attrString = messageTextField.attributedStringValue
-        var rect = attrString.boundingRect(
-            with: NSSize(width: 1600.0, height: 1600.0), options: .usesLineFragmentOrigin)
-        rect.size.width += 10
-        messageTextField.frame = rect
-        window?.setFrame(rect, display: true)
+        let size = messageTextField.intrinsicContentSize
+        let width = min(620, ceil(size.width) + 4)
+        let height = ceil(size.height)
+        window?.setContentSize(NSSize(width: width + 20, height: height + 12))
+        messageTextField.frame = NSRect(x: 10, y: 6, width: width, height: height)
     }
 
 }

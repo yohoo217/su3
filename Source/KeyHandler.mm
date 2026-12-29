@@ -120,6 +120,7 @@ static std::string su3EnglishSpelling(const std::string &word)
 }
 
 @synthesize delegate = _delegate;
+@synthesize su3LearningDefaults = _su3LearningDefaults;
 @synthesize localPredictionProvider = _localPredictionProvider;
 
 - (NSString *)inputMode
@@ -145,6 +146,7 @@ static std::string su3EnglishSpelling(const std::string &word)
 
     // Only apply the changes if the value is changed
     if (![_inputMode isEqualToString:newInputMode]) {
+        [self clear];
         _inputMode = newInputMode;
         _languageModel = newLanguageModel;
 
@@ -188,6 +190,12 @@ static std::string su3EnglishSpelling(const std::string &word)
         _grid = new Formosa::Gramambular2::ReadingGrid(lm);
         _grid->setReadingSeparator("-");
 
+        static dispatch_once_t preload;
+        dispatch_once(&preload, ^{
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                (void)su3Dictionary();
+            });
+        });
         _inputMode = InputModeBopomofo;
     }
     return self;
@@ -222,6 +230,67 @@ static std::string su3EnglishSpelling(const std::string &word)
     _languageModel->setExternalConverterEnabled(Preferences.chineseConversionStyle == ChineseConversionStyleModel);
 }
 
+// Remember only a confirmed candidate and its two preceding phonetic readings.
+// The key includes the full candidate reading, so a phrase and a single
+// character sharing its last syllable never compete for the same preference.
+- (NSString *)su3LearningKey:(NSString *)reading start:(size_t)start
+{
+    NSMutableString *key = [NSMutableString stringWithString:reading];
+    const auto& readings = _grid->readings();
+    for (int n = 0; n < 2 && start > 0; ++n) {
+        const auto& previous = readings[--start];
+        if (previous.empty() || previous[0] == '_' || previous == " ") break;
+        [key appendFormat:@"|%@", @(previous.c_str())];
+    }
+    return key;
+}
+
+- (void)su3Remember:(NSString *)value reading:(NSString *)reading start:(size_t)start
+{
+    if (!self.su3LearningDefaults || _inputMode != InputModeBopomofo ||
+        !reading.length || [reading hasPrefix:@"_"] || [reading isEqual:@" "]) return;
+    NSString *key = [self su3LearningKey:reading start:start];
+    NSMutableDictionary *entries = [[self.su3LearningDefaults dictionaryForKey:@"su3ChoicesV1"] mutableCopy];
+    if (!entries) entries = [NSMutableDictionary dictionary];
+    NSDictionary *last = entries[key];
+    NSInteger count = [last[@"value"] isEqual:value] ? 2 : 1;
+    entries[key] = @{@"value":value, @"count":@(count), @"time":@([NSDate date].timeIntervalSince1970)};
+    if (entries.count > 512) {
+        NSString *oldest = [entries keysSortedByValueUsingComparator:^NSComparisonResult(id a, id b) {
+            return [a[@"time"] compare:b[@"time"]];
+        }].firstObject;
+        [entries removeObjectForKey:oldest];
+    }
+    [self.su3LearningDefaults setObject:entries forKey:@"su3ChoicesV1"];
+}
+
+// Prefer the longest match that still exists in the current dictionary.
+- (NSDictionary *)su3ChoiceEndingAt:(size_t)index
+{
+    if (_inputMode != InputModeBopomofo || !self.su3LearningDefaults || index >= _grid->length()) return nil;
+    NSDictionary *entries = [self.su3LearningDefaults dictionaryForKey:@"su3ChoicesV1"];
+    if (!entries.count) return nil;
+    const auto& readings = _grid->readings();
+    NSMutableString *reading = [NSMutableString string];
+    NSDictionary *best = nil;
+    for (size_t length = 1; length <= Formosa::Gramambular2::ReadingGrid::kMaximumSpanLength && length <= index + 1; ++length) {
+        size_t start = index + 1 - length;
+        const auto& part = readings[start];
+        if (part.empty() || part[0] == '_' || part == " ") break;
+        if (reading.length) [reading insertString:@"-" atIndex:0];
+        [reading insertString:@(part.c_str()) atIndex:0];
+        NSDictionary *entry = entries[[self su3LearningKey:reading start:start]];
+        if (!entry) continue;
+        for (const auto& candidate : _grid->candidatesAt(index)) {
+            if (candidate.reading == reading.UTF8String && [entry[@"value"] isEqual:@(candidate.value.c_str())]) {
+                best = @{@"reading":[reading copy], @"value":entry[@"value"], @"count":entry[@"count"]};
+                break;
+            }
+        }
+    }
+    return best;
+}
+
 - (void)fixNodeWithReading:(NSString *)reading value:(NSString *)value originalCursorIndex:(size_t)originalCursorIndex useMoveCursorAfterSelectionSetting:(BOOL)flag
 {
     // Since WalkResult makes references to the current nodes, we must make a
@@ -246,7 +315,10 @@ static std::string su3EnglishSpelling(const std::string &word)
         return;
     }
     Formosa::Gramambular2::ReadingGrid::NodePtr currentNode = *nodeIter;
-    if (currentNode != nullptr && currentNode->currentUnigram().score() > -8) {
+    if (flag && currentNode && accumulatedCursor >= currentNode->spanningLength()) {
+        [self su3Remember:value reading:reading start:accumulatedCursor - currentNode->spanningLength()];
+    }
+    if (!self.su3LearningDefaults && currentNode != nullptr && currentNode->currentUnigram().score() > -8) {
         _userOverrideModel->observe(prevWalk, _latestWalk, self.actualCandidateCursorIndex, [NSDate date].timeIntervalSince1970);
     }
 
@@ -359,42 +431,49 @@ static std::string su3EnglishSpelling(const std::string &word)
     _latestWalk = Formosa::Gramambular2::ReadingGrid::WalkResult {};
 }
 
+// Only include whole nodes before the insertion point or target reading.
+- (NSString *)su3TextBeforeReading:(size_t)index
+{
+    std::string text;
+    for (const auto& node : _latestWalk.nodes) {
+        if (node->spanningLength() > index) break;
+        text += node->value();
+        index -= node->spanningLength();
+    }
+    return @(text.c_str());
+}
+
 - (NSString *)su3Completion
 {
-    if (_su3RawKeys.size() < 3) return nil;
+    if (_su3RawKeys.size() < 3 || _su3RawKeys.size() >= 40) return nil;
     NSString *prefix = @(_su3RawKeys.c_str());
     NSString *cached = nil;
     if (self.localPredictionProvider) {
-        auto context = _latestWalk.valuesAsStrings();
-        NSString *precedingText = context.empty() ? @"" : @(context.back().c_str());
-        cached = [self.localPredictionProvider cachedCompletionForPrefix:prefix precedingText:precedingText];
-        auto phoneticCandidates = _grid->candidatesAt([self actualCandidateCursorIndex]);
-        if (phoneticCandidates.size() > 1) {
-            NSMutableArray<NSString *> *values = [NSMutableArray arrayWithCapacity:phoneticCandidates.size()];
-            for (const auto& candidate : phoneticCandidates) [values addObject:@(candidate.value.c_str())];
-            [self.localPredictionProvider cachedPreferredCandidateFrom:values precedingText:precedingText];
-        }
+        cached = [self.localPredictionProvider cachedCompletionForPrefix:prefix
+            precedingText:[self su3TextBeforeReading:_grid->cursor()]];
     }
     if (cached.length > prefix.length && cached.length <= 40 && [cached hasPrefix:prefix] &&
         [cached rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyz"] invertedSet]].location == NSNotFound) return cached;
     for (const char *word : {"deploy", "coffee", "computer", "keyboard", "production", "frontend", "github", "banana"}) {
+        if (_su3RawKeys == word) return nil;
         if (std::string(word).find(_su3RawKeys) == 0) return @(word);
     }
     const auto &words = su3Dictionary();
     auto match = std::lower_bound(words.begin(), words.end(), _su3RawKeys);
-    if (match != words.end() && match->find(_su3RawKeys) == 0) return @(match->c_str());
+    if (match != words.end() && match->size() > _su3RawKeys.size() && match->find(_su3RawKeys) == 0) return @(match->c_str());
     return nil;
 }
 
-- (NSString *)su3Continuation
+- (NSString *)su3ContinuationForText:(NSString *)text
 {
-    if (!_su3RawKeys.empty() || _grid->length() == 0 || !self.localPredictionProvider) return nil;
-    std::string context;
-    for (const auto& value : _latestWalk.valuesAsStrings()) context += value;
-    if (context.size() < 4 || context.back() != ' ') return nil;
-    char previous = context[context.size() - 2];
-    if (!((previous >= 'a' && previous <= 'z') || (previous >= 'A' && previous <= 'Z'))) return nil;
-    return [self.localPredictionProvider cachedContinuationForText:@(context.c_str())];
+    if (!self.localPredictionProvider || _inputMode != InputModeBopomofo ||
+        !_su3RawKeys.empty() || !_bpmfReadingBuffer->isEmpty() ||
+        _grid->cursor() != _grid->length() || text.length < 2) return nil;
+    unichar last = [text characterAtIndex:text.length - 1];
+    BOOL chinese = last >= 0x3400 && last <= 0x9fff;
+    if (!chinese && !(last == ' ' && [[NSCharacterSet letterCharacterSet]
+            characterIsMember:[text characterAtIndex:text.length - 2]])) return nil;
+    return [self.localPredictionProvider cachedContinuationForText:text];
 }
 
 - (void)su3InsertWord:(const std::string&)word
@@ -488,6 +567,28 @@ static std::string su3EnglishSpelling(const std::string &word)
             [self _handleCandidateState:state input:input stateCallback:stateCallback errorCallback:errorCallback];
         }
         return YES;
+    }
+
+    // Accept only the suggestion actually rendered for this composition.
+    if ([state isKindOfClass:[InputStateInputting class]] && !input.isShiftHold &&
+        !input.isControlHold && !input.isCommandHold && !input.isCapsLockOn) {
+        InputStateInputting *current = (InputStateInputting *)state;
+        if (current.continuation.length && !input.isOptionHold && charCode == 27) {
+            current.dismissedContinuation = YES;
+            current.continuation = @"";
+            current.tooltip = @"";
+            stateCallback(current);
+            return YES;
+        }
+        BOOL partial = input.isOptionHold && input.isRight;
+        if (current.continuation.length && (partial || (!input.isOptionHold && charCode == 9))) {
+            NSString *suffix = partial ? current.firstContinuationWord : current.continuation;
+            NSString *text = [current.composingBuffer stringByAppendingString:suffix];
+            [self clear];
+            stateCallback([[InputStateCommitting alloc] initWithPoppedText:text]);
+            stateCallback([[InputStateEmptyIgnoringPreviousState alloc] init]);
+            return YES;
+        }
     }
 
     // if the inputText is empty, it's a function key combination, we ignore it
@@ -609,7 +710,7 @@ static std::string su3EnglishSpelling(const std::string &word)
         stateCallback([self buildInputtingState]);
         return YES;
     }
-    if (charCode == 8 || input.isCursorBackward || input.isCursorForward)
+    if ((charCode == 8 && _su3RawKeys.empty()) || input.isCursorBackward || input.isCursorForward)
         _su3ManualCapitals.clear();
     const bool track = _inputMode == InputModeBopomofo && composing && unmodified &&
         _bpmfReadingBuffer->keyboardLayout() == Formosa::Mandarin::BopomofoKeyboardLayout::StandardLayout();
@@ -625,15 +726,6 @@ static std::string su3EnglishSpelling(const std::string &word)
         return YES;
     }
     if (track && charCode == 9) {
-        NSString *continuation = [self su3Continuation];
-        if (continuation) {
-            NSString *word = [[continuation componentsSeparatedByString:@" "] firstObject];
-            [self su3InsertWord:std::string(word.UTF8String)];
-            _grid->insertReading(" ");
-            [self _walk];
-            stateCallback([self buildInputtingState]);
-            return YES;
-        }
         if (_su3RawKeys.size() == 1 && _bpmfReadingBuffer->keyboardLayout()
                 ->keySequenceFromSyllable(_bpmfReadingBuffer->keyboardLayout()
                     ->syllableFromKeySequence(_su3RawKeys)) == _su3RawKeys) {
@@ -653,10 +745,10 @@ static std::string su3EnglishSpelling(const std::string &word)
     // A following nonletter phonetic key supplies evidence for the boundary.
     // Replay only an exact, dictionary-backed Zhuyin suffix after the English word.
     const bool finishFirstTone = charCode == ' ' || charCode == 13;
-    if (track && !su3EnglishWord(_su3RawKeys) && charCode < 128 && !(charCode >= 'a' && charCode <= 'z') &&
+    if (track && charCode < 128 && !(charCode >= 'a' && charCode <= 'z') && !su3EnglishWord(_su3RawKeys) &&
         (finishFirstTone || (_bpmfReadingBuffer->isValidKey((char)charCode) && charCode != ' '))) {
         auto layout = _bpmfReadingBuffer->keyboardLayout();
-        for (size_t n = _su3RawKeys.size(); n >= 3; --n) {
+        for (size_t n = _su3RawKeys.size(); n >= 3 && _su3RawKeys.size() - n <= 3; --n) {
             std::string suffix = _su3RawKeys.substr(n);
             if (!finishFirstTone) suffix.push_back((char)charCode);
             if (suffix.empty()) continue;
@@ -675,12 +767,17 @@ static std::string su3EnglishSpelling(const std::string &word)
         if (!_su3RawKeys.empty() || _bpmfReadingBuffer->isEmpty()) {
             _su3FlipAmbiguousLetter = false;
             _su3RawKeys.push_back(static_cast<char>(charCode));
-            if (_su3RawKeys.size() > 40) _su3RawKeys.clear();
         }
-    } else if (track && charCode == 8 && _su3RawKeys.size() > 3) {
+    } else if (track && charCode == 8 && !_su3RawKeys.empty()) {
         // The phonetic buffer collapses repeated consonants. Replay the
         // original keys to restore the exact prefix after a correction.
         _su3RawKeys.pop_back();
+        _su3FlipAmbiguousLetter = false;
+        if (_su3RawKeys.empty() && !_grid->length()) {
+            [self clear];
+            stateCallback([[InputStateEmptyIgnoringPreviousState alloc] init]);
+            return YES;
+        }
         _bpmfReadingBuffer->clear();
         for (char key : _su3RawKeys) _bpmfReadingBuffer->combineKey(key);
         stateCallback([self buildInputtingState]);
@@ -789,7 +886,18 @@ static std::string su3EnglishSpelling(const std::string &word)
         [self _walk];
 
         // get user override model suggestion
-        if (_inputMode != InputModePlainBopomofo) {
+        if (self.su3LearningDefaults && _grid->cursor() > 0) {
+            size_t index = _grid->cursor() - 1;
+            NSDictionary *choice = [self su3ChoiceEndingAt:index];
+            if ([choice[@"count"] integerValue] >= 2) {
+                Formosa::Gramambular2::ReadingGrid::Candidate selected(
+                    [choice[@"reading"] UTF8String], [choice[@"value"] UTF8String]);
+                using Override = Formosa::Gramambular2::ReadingGrid::Node::OverrideType;
+                auto strength = [choice[@"reading"] containsString:@"-"] ?
+                    Override::kOverrideValueWithHighScore : Override::kOverrideValueWithScoreFromTopUnigram;
+                if (_grid->overrideCandidate(index, selected, strength)) [self _walk];
+            }
+        } else if (_inputMode != InputModePlainBopomofo) {
             McBopomofo::UserOverrideModel::Suggestion suggestion = _userOverrideModel->suggest(_latestWalk, self.actualCandidateCursorIndex, [NSDate date].timeIntervalSince1970);
             if (!suggestion.empty()) {
                 Formosa::Gramambular2::ReadingGrid::Node::OverrideType type = suggestion.forceHighScoreOverride ? Formosa::Gramambular2::ReadingGrid::Node::OverrideType::kOverrideValueWithHighScore : Formosa::Gramambular2::ReadingGrid::Node::OverrideType::kOverrideValueWithScoreFromTopUnigram;
@@ -2735,17 +2843,38 @@ static std::string su3EnglishSpelling(const std::string &word)
         newState.tooltip = completion ? [@"Tab  " stringByAppendingString:completion] : tooltip;
     }
     if (_su3RawKeys.size() >= 2) {
-        NSString *english = completion != nil ? completion : @(_su3RawKeys.c_str());
-        std::string phonetic = _bpmfReadingBuffer->composedString();
-        if (!phonetic.empty()) {
-            newState.tooltip = [NSString stringWithFormat:@"英文 %@ · 注音 %@ · Tab 補英文", english, @(phonetic.c_str())];
-        } else if (completion) {
-            newState.tooltip = [@"英文 · Tab  " stringByAppendingString:completion];
+        auto layout = _bpmfReadingBuffer->keyboardLayout();
+        auto syllable = _bpmfReadingBuffer->syllable();
+        if (completion) {
+            newState.tooltip = [NSString stringWithFormat:@"%@   ⇥ Tab 補全", completion];
+        } else if (layout->keySequenceFromSyllable(syllable) == _su3RawKeys) {
+            NSString *action = [self su3MatchesEnglish] ? @"加聲調" : @"空白選中文";
+            newState.tooltip = [NSString stringWithFormat:@"英文 %@   注音 %@   %@",
+                                reading, @(syllable.composedString().c_str()), action];
         }
     }
     if (_su3RawKeys.empty()) {
-        NSString *continuation = [self su3Continuation];
-        if (continuation) newState.tooltip = [NSString stringWithFormat:@"接續 %@ · Tab 接一詞", continuation];
+        // Warm the ranking before the user opens the list. Never reorder a visible list.
+        if (self.localPredictionProvider && _inputMode == InputModeBopomofo &&
+            _bpmfReadingBuffer->isEmpty() && _grid->length() > 1) {
+            size_t index = self.actualCandidateCursorIndex;
+            if (_grid->readings()[index].find("_") != 0) {
+                NSMutableArray<NSString *> *values = [NSMutableArray array];
+                for (const auto& item : _grid->candidatesAt(index)) {
+                    [values addObject:@(item.value.c_str())];
+                    if (values.count == 24) break;
+                }
+                if (values.count > 1) {
+                    [self.localPredictionProvider cachedPreferredCandidateFrom:values
+                        precedingText:[self su3TextBeforeReading:index]];
+                }
+            }
+        }
+        NSString *continuation = [self su3ContinuationForText:composedText];
+        if (continuation.length && !newState.tooltip.length) {
+            newState.continuation = continuation;
+            newState.tooltip = [NSString stringWithFormat:@"%@   ⇥ Tab 整句   ⌥→ 一詞", continuation];
+        }
     }
     return newState;
 }
@@ -2784,11 +2913,23 @@ static std::string su3EnglishSpelling(const std::string &word)
         [candidatesArray addObject:candidate];
     }
 
-    if (self.localPredictionProvider && candidatesArray.count > 1) {
+    NSDictionary *choice = [self su3ChoiceEndingAt:self.actualCandidateCursorIndex];
+    if (choice) {
+        NSUInteger index = [candidatesArray indexOfObjectPassingTest:^BOOL(InputStateCandidate *item, NSUInteger i, BOOL *stop) {
+            return [item.reading isEqual:choice[@"reading"]] && [item.value isEqual:choice[@"value"]];
+        }];
+        if (index != NSNotFound && index > 0) {
+            id item = candidatesArray[index];
+            [candidatesArray removeObjectAtIndex:index];
+            [candidatesArray insertObject:item atIndex:0];
+        }
+    } else if (self.localPredictionProvider && candidatesArray.count > 1) {
         NSMutableArray<NSString *> *candidateValues = [NSMutableArray arrayWithCapacity:candidatesArray.count];
-        for (InputStateCandidate *candidate in candidatesArray) [candidateValues addObject:candidate.value];
-        auto contextValues = _latestWalk.valuesAsStrings();
-        NSString *precedingText = contextValues.empty() ? @"" : @(contextValues.back().c_str());
+        for (InputStateCandidate *candidate in candidatesArray) {
+            [candidateValues addObject:candidate.value];
+            if (candidateValues.count == 24) break;
+        }
+        NSString *precedingText = [self su3TextBeforeReading:self.actualCandidateCursorIndex];
         NSString *preferred = [self.localPredictionProvider cachedPreferredCandidateFrom:candidateValues precedingText:precedingText];
         NSUInteger preferredIndex = preferred ? [candidateValues indexOfObject:preferred] : NSNotFound;
         if (preferredIndex != NSNotFound && preferredIndex > 0) {

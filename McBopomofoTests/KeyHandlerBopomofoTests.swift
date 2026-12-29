@@ -21,12 +21,25 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 // OTHER DEALINGS IN THE SOFTWARE.
 
+import AppKit
 import XCTest
 
 private final class SU3TestPredictionProvider: NSObject, SU3LocalPredictionProvider {
-    func cachedCompletion(forPrefix prefix: String, precedingText context: String) -> String? { nil }
+    var prediction: String?
+    var lastContext = ""
+    func cachedCompletion(forPrefix prefix: String, precedingText context: String) -> String? {
+        lastContext = context
+        return prediction
+    }
     func cachedPreferredCandidate(from candidates: [String], precedingText context: String) -> String? { nil }
-    func cachedContinuation(forText text: String) -> String? { text == "coffee " ? "is ready" : nil }
+    func cachedContinuation(forText text: String) -> String? {
+        switch text {
+        case "coffee ": return "is ready."
+        case "你好": return "，今天有空嗎？"
+        case "你coffee ": return "is ready 了。"
+        default: return nil
+        }
+    }
 }
 
 @testable import McBopomofo
@@ -61,6 +74,16 @@ class KeyHandlerBopomofoTests: XCTestCase {
         Preferences.keyboardLayout = savedKeyboardLayout
     }
 
+    func testSu3ShortcutLayoutRestoresOnRelease() {
+        for flag: NSEvent.ModifierFlags in [.command, .control, .option, .function, [.command, .shift]] {
+            XCTAssertTrue(su3UsesFunctionLayout(flag, includeShift: false))
+            XCTAssertFalse(su3UsesFunctionLayout([], includeShift: true))
+        }
+        XCTAssertFalse(su3UsesFunctionLayout(.capsLock, includeShift: true))
+        XCTAssertFalse(su3UsesFunctionLayout(.shift, includeShift: false))
+        XCTAssertTrue(su3UsesFunctionLayout(.shift, includeShift: true))
+    }
+
     func testSu3InputModeAcceptsDerivedSourceIdentifiers() {
         XCTAssertEqual(su3InputMode(for: "com.su3.inputmethod.su3.Bopomofo"), .bopomofo)
         XCTAssertEqual(su3InputMode(for: "com.su3.inputmethod.su3.su3.Bopomofo"), .bopomofo)
@@ -73,7 +96,7 @@ class KeyHandlerBopomofoTests: XCTestCase {
         var committed = ""
         for ch in keys {
             let value = String(ch)
-            let input = KeyHandlerInput(inputText: value, keyCode: ch == "\u{f702}" ? 123 : 0, charCode: charCode(value), flags: ch.isUppercase ? [.shift] : [], isVerticalMode: false)
+            let input = KeyHandlerInput(inputText: value, keyCode: ch == "\u{f702}" ? 123 : (ch == "\u{f703}" ? 124 : 0), charCode: charCode(value), flags: ch == "\u{f703}" ? [.option] : (ch.isUppercase ? [.shift] : []), isVerticalMode: false)
             _ = handler.handle(input: input, state: state) { next in
                 state = next
                 if let commit = next as? InputState.Committing { committed += commit.poppedText }
@@ -84,6 +107,67 @@ class KeyHandlerBopomofoTests: XCTestCase {
     }
     func testSu3RetypeAfterSpacedEnglishDeleted() { XCTAssertEqual(typeMixed("coffee " + String(repeating: "\u{8}", count: 7) + "coffee ").buffer, "coffee ") }
     func testSu3RetypeAfterPreviewDeleted() { XCTAssertEqual(typeMixed("coffee" + String(repeating: "\u{8}", count: 6) + "coffee ").buffer, "coffee ") }
+
+    func testSu3ShortPrefixEdits() {
+        for prefix in ["pr", "dep", "zzz", "abc", "coffee", "pro"] {
+            handler.clear()
+            XCTAssertEqual(typeMixed(prefix + "\u{8}").buffer, String(prefix.dropLast()))
+        }
+    }
+
+    func testSu3LongLiteralReturn() {
+        let word = String(repeating: "xyz", count: 18)
+        XCTAssertEqual(typeMixed(word + "\r").committed, word)
+    }
+
+    func testSu3NoPhantomTabHint() {
+        XCTAssertFalse(typeMixed("zzzzzz").tooltip.contains("Tab"))
+    }
+
+    func testSu3PreserveShiftOnCorrection() {
+        XCTAssertEqual(typeMixed("Macx\u{8}").buffer, "Mac")
+    }
+
+    func testSu3AcceptThenSwitchOnce() {
+        for _ in 0..<30 {
+            _ = typeMixed("su3dep\tcl3")
+            var commits: [String] = []
+            for _ in 0..<2 {
+                handler.handleForceCommit { state in
+                    if let value = state as? InputState.Committing { commits.append(value.poppedText) }
+                }
+            }
+            XCTAssertEqual(commits, ["你deploy好"])
+        }
+    }
+
+    func testSu3PredictionSeesWholePrefixContext() {
+        let provider = SU3TestPredictionProvider()
+        handler.localPredictionProvider = provider
+        provider.prediction = "prepare"
+        XCTAssertEqual(typeMixed("coffee pre\t").buffer, "coffee prepare")
+        XCTAssertEqual(provider.lastContext, "coffee ")
+    }
+
+    func testSu3RejectsStaleAndMalformedSuggestions() {
+        let provider = SU3TestPredictionProvider()
+        handler.localPredictionProvider = provider
+        for bad in ["coffee", "dep", "deploy!", "dep loy", "dep" + String(repeating: "x", count: 50)] {
+            handler.clear()
+            provider.prediction = bad
+            XCTAssertEqual(typeMixed("dep\t").buffer, "deploy")
+        }
+    }
+
+    func testSu3ModeSwitchClearsPendingLetters() {
+        for _ in 0..<30 {
+            _ = typeMixed("dep")
+            handler.inputMode = .plainBopomofo
+            XCTAssertEqual((handler.buildInputtingState() as? InputState.Inputting)?.composingBuffer, "")
+            handler.inputMode = .bopomofo
+            XCTAssertEqual(typeMixed("su3coffeecl3\r").committed, "你coffee好")
+        }
+    }
 
     func testEnglishWithoutSpace() {
         XCTAssertEqual(typeMixed("su3coffeecl3\r").committed, "你coffee好")
@@ -115,11 +199,63 @@ class KeyHandlerBopomofoTests: XCTestCase {
         XCTAssertEqual(typeMixed("coffee,").committed, "coffee,")
     }
 
-    func testSu3AcceptsOneWordOfSentenceSuggestion() {
+    func testSu3AcceptsSentenceInThreeLanguages() {
         handler.localPredictionProvider = SU3TestPredictionProvider()
-        XCTAssertEqual(typeMixed("coffee ").tooltip, "接續 is ready · Tab 接一詞")
+        XCTAssertEqual(typeMixed("coffee \t").committed, "coffee is ready.")
+        XCTAssertEqual(typeMixed("su3cl3\t").committed, "你好，今天有空嗎？")
+        XCTAssertEqual(typeMixed("su3coffee \t").committed, "你coffee is ready 了。")
+    }
+
+    func testSu3PartialSentenceAndDismissal() {
+        handler.localPredictionProvider = SU3TestPredictionProvider()
+        XCTAssertEqual(typeMixed("coffee \u{f703}").committed, "coffee is ")
+        let result = typeMixed("coffee \u{1b}")
+        XCTAssertEqual(result.buffer, "coffee ")
+        XCTAssertTrue(result.tooltip.isEmpty)
+        XCTAssertEqual(result.committed, "")
+    }
+
+    func testSu3UnacceptedSuggestionDoesNotCommit() {
+        handler.localPredictionProvider = SU3TestPredictionProvider()
+        XCTAssertEqual(typeMixed("coffee ready\r").committed, "coffee ready")
+        _ = typeMixed("coffee ")
+        var value = ""
+        handler.handleForceCommit { value = ($0 as? InputState.Committing)?.poppedText ?? "" }
+        XCTAssertEqual(value, "coffee ")
+    }
+
+    func testSu3FiltersInvalidSentenceResponses() {
+        XCTAssertEqual(su3ValidatedSuffix("你好，今天天氣很好。", after: "你好"), "，今天天氣很好。")
+        XCTAssertNil(su3ValidatedSuffix("hello\nworld", after: "coffee "))
+        XCTAssertEqual(su3ValidatedSuffix("like to go home.", after: "I would like to "), "go home.")
+        XCTAssertEqual(su3ValidatedSuffix("**旅行**", after: "我今天想去"), "旅行")
+        XCTAssertEqual(su3ValidatedSuffix("deploy 到雲端", after: "我等等要 deploy "), "到雲端")
+        XCTAssertEqual(su3ValidatedSuffix("today", after: "I want to "), "today")
+        XCTAssertNil(su3ValidatedSuffix("coffee ", after: "coffee "))
+        XCTAssertNil(su3ValidatedSuffix(String(repeating: "字", count: 101), after: "你好"))
+    }
+
+    func testSu3LearnsManualChoicesAcrossSessions() throws {
+        let suite = "su3.tests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for _ in 0..<2 {
+            handler = KeyHandler()
+            handler.su3LearningDefaults = UserDefaults(suiteName: suite)
+            XCTAssertEqual(typeMixed("su3").buffer, "你")
+            handler.fixNode(reading: "ㄋㄧˇ", value: "妳", originalCursorIndex: handler.cursorIndex,
+                            useMoveCursorAfterSelectionSetting: true)
+            XCTAssertEqual((handler.buildInputtingState() as? InputState.Inputting)?.composingBuffer, "妳")
+        }
+        handler = KeyHandler()
+        handler.su3LearningDefaults = UserDefaults(suiteName: suite)
+        XCTAssertEqual(typeMixed("su3\r").committed, "妳")
+        XCTAssertEqual(typeMixed("ji3su3\r").committed, "我你")
+        _ = typeMixed("su3")
+        handler.fixNode(reading: "ㄋㄧˇ", value: "你", originalCursorIndex: handler.cursorIndex,
+                        useMoveCursorAfterSelectionSetting: true)
         handler.clear()
-        XCTAssertEqual(typeMixed("coffee \t").buffer, "coffee is ")
+        XCTAssertEqual(typeMixed("su3").buffer, "你")
     }
 
     func testSu3EnglishPreview() {
@@ -134,7 +270,7 @@ class KeyHandlerBopomofoTests: XCTestCase {
         let result = typeMixed("su")
         XCTAssertTrue(result.tooltip.contains("英文"))
         XCTAssertTrue(result.tooltip.contains("注音"))
-        XCTAssertTrue(result.tooltip.contains("Tab"))
+        XCTAssertTrue(result.tooltip.contains("聲調"))
     }
 
     func testSu3AmbiguousSingleLetterOnFocusChange() {
@@ -1240,7 +1376,7 @@ class KeyHandlerBopomofoTests: XCTestCase {
         }
         XCTAssertTrue(state is InputState.Inputting, "\(state)")
         if let state = state as? InputState.Inputting {
-            XCTAssertEqual(state.composingBuffer, "ㄋ")
+            XCTAssertEqual(state.composingBuffer, "s")
             XCTAssertEqual(state.cursorIndex, 1)
         }
 
@@ -1325,7 +1461,7 @@ class KeyHandlerBopomofoTests: XCTestCase {
         }
         XCTAssertTrue(state is InputState.Inputting, "\(state)")
         if let state = state as? InputState.Inputting {
-            XCTAssertEqual(state.composingBuffer, "你ㄏ")
+            XCTAssertEqual(state.composingBuffer, "你c")
             XCTAssertEqual(state.cursorIndex, 2)
         }
 
